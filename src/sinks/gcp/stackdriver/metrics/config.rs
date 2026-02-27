@@ -1,5 +1,4 @@
 use bytes::Bytes;
-use goauth::scopes::Scope;
 use http::{Request, Uri, header::CONTENT_TYPE};
 use snafu::ResultExt;
 
@@ -8,7 +7,7 @@ use super::{
     sink::StackdriverMetricsSink,
 };
 use crate::{
-    gcp::{GcpAuthConfig, GcpAuthenticator},
+    gcp::{GcpAuthConfig, GcpAuthenticator, Scope},
     http::HttpClient,
     sinks::{
         HTTPRequestBuilderSnafu, gcp,

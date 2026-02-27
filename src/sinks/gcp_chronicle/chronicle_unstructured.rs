@@ -5,7 +5,6 @@ use std::{collections::HashMap, io};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{future::BoxFuture, task::Poll};
-use goauth::scopes::Scope;
 use http::{
     Request, StatusCode, Uri,
     header::{self, HeaderName, HeaderValue},
@@ -30,7 +29,7 @@ use vrl::value::Kind;
 use crate::{
     codecs::{self, EncodingConfig},
     config::{GenerateConfig, SinkConfig, SinkContext},
-    gcp::{GcpAuthConfig, GcpAuthenticator},
+    gcp::{GcpAuthConfig, GcpAuthenticator, Scope},
     http::HttpClient,
     schema,
     sinks::{

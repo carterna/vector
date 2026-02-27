@@ -5,32 +5,21 @@ use std::{
 };
 
 use base64::prelude::{BASE64_URL_SAFE, Engine as _};
-pub use goauth::scopes::Scope;
-use goauth::{
-    GoErr,
-    auth::{JwtClaims, Token, TokenErr},
-    credentials::Credentials,
+use google_cloud_auth::credentials::{
+    self, AccessTokenCredentials, external_account, impersonated, service_account, user_account,
 };
 use http::{Uri, uri::PathAndQuery};
-use http_body::{Body as _, Collected};
 use hyper::header::AUTHORIZATION;
-use smpl_jwt::Jwt;
-use snafu::{ResultExt, Snafu};
+use snafu::Snafu;
 use tokio::sync::watch;
 use vector_lib::{configurable::configurable_component, sensitive_string::SensitiveString};
 
-use crate::{
-    config::ProxyConfig,
-    http::{HttpClient, HttpError},
-};
+const TOKEN_ERROR_RETRY_SECS: u64 = 2;
 
-const SERVICE_ACCOUNT_TOKEN_URL: &str =
-    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
-
-// See https://cloud.google.com/compute/docs/access/authenticate-workloads#applications
-const METADATA_TOKEN_EXPIRY_MARGIN_SECS: u64 = 200;
-
-const METADATA_TOKEN_ERROR_RETRY_SECS: u64 = 2;
+#[cfg(test)]
+const TOKEN_REFRESH_INTERVAL_SECS: u64 = 1;
+#[cfg(not(test))]
+const TOKEN_REFRESH_INTERVAL_SECS: u64 = 3000;
 
 pub const PUBSUB_URL: &str = "https://pubsub.googleapis.com";
 
@@ -38,31 +27,52 @@ pub static PUBSUB_ADDRESS: LazyLock<String> = LazyLock::new(|| {
     std::env::var("EMULATOR_ADDRESS").unwrap_or_else(|_| "http://localhost:8681".into())
 });
 
+#[derive(Clone, Copy, Debug)]
+pub enum Scope {
+    CloudPlatform,
+    Compute,
+    DevStorageReadWrite,
+    LoggingWrite,
+    MalachiteIngestion,
+    MonitoringWrite,
+    PubSub,
+}
+
+impl Scope {
+    fn as_scope(self) -> &'static str {
+        match self {
+            Self::CloudPlatform => "https://www.googleapis.com/auth/cloud-platform",
+            Self::Compute => "https://www.googleapis.com/auth/compute",
+            Self::DevStorageReadWrite => "https://www.googleapis.com/auth/devstorage.read_write",
+            Self::LoggingWrite => "https://www.googleapis.com/auth/logging.write",
+            Self::MalachiteIngestion => "https://www.googleapis.com/auth/malachite-ingestion",
+            Self::MonitoringWrite => "https://www.googleapis.com/auth/monitoring.write",
+            Self::PubSub => "https://www.googleapis.com/auth/pubsub",
+        }
+    }
+}
+
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub))]
 pub enum GcpError {
     #[snafu(display("This requires one of api_key or credentials_path to be defined"))]
     MissingAuth,
-    #[snafu(display("Invalid GCP credentials: {}", source))]
-    InvalidCredentials { source: GoErr },
-    #[snafu(display("Invalid GCP API key: {}", source))]
+    #[snafu(display("Invalid GCP credentials: {message}"))]
+    InvalidCredentials { message: String },
+    #[snafu(display("Invalid GCP credential type: {credential_type}"))]
+    InvalidCredentialType { credential_type: String },
+    #[snafu(display("Failed to read GCP credentials file: {source}"))]
+    ReadCredentials { source: std::io::Error },
+    #[snafu(display("Failed to parse GCP credentials JSON: {source}"))]
+    ParseCredentials { source: serde_json::Error },
+    #[snafu(display("Invalid GCP API key: {source}"))]
     InvalidApiKey { source: base64::DecodeError },
     #[snafu(display("Healthcheck endpoint forbidden"))]
     HealthcheckForbidden,
-    #[snafu(display("Invalid RSA key in GCP credentials: {}", source))]
-    InvalidRsaKey { source: GoErr },
-    #[snafu(display("Failed to get OAuth token: {}", source))]
-    GetToken { source: GoErr },
-    #[snafu(display("Failed to get OAuth token text: {}", source))]
-    GetTokenBytes { source: hyper::Error },
-    #[snafu(display("Failed to get implicit GCP token: {}", source))]
-    GetImplicitToken { source: HttpError },
-    #[snafu(display("Failed to parse OAuth token JSON: {}", source))]
-    TokenFromJson { source: TokenErr },
-    #[snafu(display("Failed to parse OAuth token JSON text: {}", source))]
-    TokenJsonFromStr { source: serde_json::Error },
-    #[snafu(display("Failed to build HTTP client: {}", source))]
-    BuildHttpClient { source: HttpError },
+    #[snafu(display("Failed to get OAuth token: {message}"))]
+    GetToken { message: String },
+    #[snafu(display("Failed to get implicit GCP token: {message}"))]
+    GetImplicitToken { message: String },
 }
 
 /// Configuration of the authentication strategy for interacting with GCP services.
@@ -77,26 +87,26 @@ pub enum GcpError {
 pub struct GcpAuthConfig {
     /// An [API key][gcp_api_key].
     ///
-    /// Either an API key or a path to a service account credentials JSON file can be specified.
+    /// Either an API key or a path to a credentials JSON file can be specified.
     ///
     /// If both are unset, the `GOOGLE_APPLICATION_CREDENTIALS` environment variable is checked for a filename. If no
     /// filename is named, an attempt is made to fetch an instance service account for the compute instance the program is
-    /// running on. If this is not on a GCE instance, then you must define it with an API key or service account
-    /// credentials JSON file.
+    /// running on. If this is not on a GCE instance, then you must define it with an API key or credentials JSON file.
     ///
     /// [gcp_api_key]: https://cloud.google.com/docs/authentication/api-keys
     pub api_key: Option<SensitiveString>,
 
-    /// Path to a [service account][gcp_service_account_credentials] credentials JSON file.
+    /// Path to a Google Cloud credentials JSON file.
     ///
-    /// Either an API key or a path to a service account credentials JSON file can be specified.
+    /// Supported credential types include `service_account`, `external_account`
+    /// (Workload Identity Federation), `impersonated_service_account`, and
+    /// `authorized_user`.
+    ///
+    /// Either an API key or a path to a credentials JSON file can be specified.
     ///
     /// If both are unset, the `GOOGLE_APPLICATION_CREDENTIALS` environment variable is checked for a filename. If no
     /// filename is named, an attempt is made to fetch an instance service account for the compute instance the program is
-    /// running on. If this is not on a GCE instance, then you must define it with an API key or service account
-    /// credentials JSON file.
-    ///
-    /// [gcp_service_account_credentials]: https://cloud.google.com/docs/authentication/production#manually
+    /// running on. If this is not on a GCE instance, then you must define it with an API key or credentials JSON file.
     pub credentials_path: Option<String>,
 
     /// Skip all authentication handling. For use with integration tests only.
@@ -115,43 +125,72 @@ impl GcpAuthConfig {
             match (&creds_path, &self.api_key) {
                 (Some(path), _) => GcpAuthenticator::from_file(path, scope).await?,
                 (None, Some(api_key)) => GcpAuthenticator::from_api_key(api_key.inner())?,
-                (None, None) => GcpAuthenticator::new_implicit().await?,
+                (None, None) => GcpAuthenticator::new_implicit(scope).await?,
             }
         })
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum GcpAuthenticator {
     Credentials(Arc<InnerCreds>),
     ApiKey(Box<str>),
     None,
 }
 
-#[derive(Debug)]
+impl std::fmt::Debug for GcpAuthenticator {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Credentials(_) => formatter.write_str("Credentials(..)"),
+            Self::ApiKey(_) => formatter.write_str("ApiKey(..)"),
+            Self::None => formatter.write_str("None"),
+        }
+    }
+}
+
 pub struct InnerCreds {
-    creds: Option<(Credentials, Scope)>,
-    token: RwLock<Token>,
+    creds: AccessTokenCredentials,
+    token: RwLock<String>,
+    implicit: bool,
 }
 
 impl GcpAuthenticator {
     async fn from_file(path: &str, scope: Scope) -> crate::Result<Self> {
-        let creds = Credentials::from_file(path).context(InvalidCredentialsSnafu)?;
-        let token = RwLock::new(fetch_token(&creds, &scope).await?);
-        let creds = Some((creds, scope));
-        Ok(Self::Credentials(Arc::new(InnerCreds { creds, token })))
+        let credentials_content = tokio::fs::read_to_string(path)
+            .await
+            .map_err(|source| GcpError::ReadCredentials { source })?;
+
+        let (credentials_json, credential_type) = parse_credentials(&credentials_content)?;
+        let creds = build_file_credentials(credentials_json, credential_type.as_str(), scope)?;
+        let token = RwLock::new(fetch_token(&creds, false).await?);
+
+        Ok(Self::Credentials(Arc::new(InnerCreds {
+            creds,
+            token,
+            implicit: false,
+        })))
     }
 
-    async fn new_implicit() -> crate::Result<Self> {
-        let token = RwLock::new(get_token_implicit().await?);
-        let creds = None;
-        Ok(Self::Credentials(Arc::new(InnerCreds { creds, token })))
+    async fn new_implicit(scope: Scope) -> crate::Result<Self> {
+        let creds = credentials::Builder::default()
+            .with_scopes([scope.as_scope()])
+            .build_access_token_credentials()
+            .map_err(|error| GcpError::InvalidCredentials {
+                message: error.to_string(),
+            })?;
+        let token = RwLock::new(fetch_token(&creds, true).await?);
+
+        Ok(Self::Credentials(Arc::new(InnerCreds {
+            creds,
+            token,
+            implicit: true,
+        })))
     }
 
     fn from_api_key(api_key: &str) -> crate::Result<Self> {
         BASE64_URL_SAFE
             .decode(api_key)
-            .context(InvalidApiKeySnafu)?;
+            .map_err(|source| GcpError::InvalidApiKey { source })?;
         Ok(Self::ApiKey(api_key.into()))
     }
 
@@ -201,34 +240,32 @@ impl GcpAuthenticator {
     async fn token_regenerator(self, sender: watch::Sender<()>) {
         match self {
             Self::Credentials(inner) => {
-                let mut expires_in = inner.token.read().unwrap().expires_in() as u64;
+                let mut deadline = Duration::from_secs(TOKEN_REFRESH_INTERVAL_SECS);
                 loop {
-                    let deadline = Duration::from_secs(
-                        expires_in
-                            .saturating_sub(METADATA_TOKEN_EXPIRY_MARGIN_SECS)
-                            .max(METADATA_TOKEN_ERROR_RETRY_SECS),
-                    );
                     debug!(
                         deadline = deadline.as_secs(),
                         "Sleeping before refreshing GCP authentication token.",
                     );
                     tokio::time::sleep(deadline).await;
+
                     match inner.regenerate_token().await {
-                        Ok(()) => {
+                        Ok(changed) => {
+                            deadline = Duration::from_secs(TOKEN_REFRESH_INTERVAL_SECS);
+                            // Keep watcher notification behavior stable for call sites
+                            // that use this signal to re-establish long-lived streams.
                             sender.send_replace(());
-                            debug!("GCP authentication token renewed.");
-                            // Rather than an expected fresh token, the Metadata Server may return
-                            // the same (cached) token during the last 300 seconds of its lifetime.
-                            // This scenario is handled by retrying the token refresh after the
-                            // METADATA_TOKEN_ERROR_RETRY_SECS period when a fresh token is expected
-                            expires_in = inner.token.read().unwrap().expires_in() as u64;
+                            if changed {
+                                debug!("GCP authentication token renewed.");
+                            } else {
+                                debug!("GCP authentication token remains unchanged.");
+                            }
                         }
                         Err(error) => {
                             error!(
                                 message = "Failed to update GCP authentication token.",
                                 %error
                             );
-                            expires_in = METADATA_TOKEN_EXPIRY_MARGIN_SECS;
+                            deadline = Duration::from_secs(TOKEN_ERROR_RETRY_SECS);
                         }
                     }
                 }
@@ -244,84 +281,118 @@ impl GcpAuthenticator {
 }
 
 impl InnerCreds {
-    async fn regenerate_token(&self) -> crate::Result<()> {
-        let token = match &self.creds {
-            Some((creds, scope)) => fetch_token(creds, scope).await?,
-            None => get_token_implicit().await?,
-        };
-        *self.token.write().unwrap() = token;
-        Ok(())
+    async fn regenerate_token(&self) -> crate::Result<bool> {
+        let token = fetch_token(&self.creds, self.implicit).await?;
+        let mut current = self.token.write().unwrap();
+        let changed = *current != token;
+        if changed {
+            *current = token;
+        }
+        Ok(changed)
     }
 
     fn make_token(&self) -> String {
-        let token = self.token.read().unwrap();
-        format!("{} {}", token.token_type(), token.access_token())
+        self.token.read().unwrap().clone()
     }
 }
 
-async fn fetch_token(creds: &Credentials, scope: &Scope) -> crate::Result<Token> {
-    let claims = JwtClaims::new(
-        creds.iss(),
-        std::slice::from_ref(scope),
-        creds.token_uri(),
-        None,
-        None,
-    );
-    let rsa_key = creds.rsa_key().context(InvalidRsaKeySnafu)?;
-    let jwt = Jwt::new(claims, rsa_key, None);
+fn parse_credentials(credentials_content: &str) -> Result<(serde_json::Value, String), GcpError> {
+    let parsed: serde_json::Value = serde_json::from_str(credentials_content)
+        .map_err(|source| GcpError::ParseCredentials { source })?;
 
-    debug!(
-        message = "Fetching GCP authentication token.",
-        project = ?creds.project(),
-        iss = ?creds.iss(),
-        token_uri = ?creds.token_uri(),
-    );
-    goauth::get_token(&jwt, creds)
-        .await
-        .context(GetTokenSnafu)
-        .map_err(Into::into)
+    let Some(credential_type) = parsed
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+    else {
+        return Err(GcpError::InvalidCredentials {
+            message: "credentials JSON is missing a `type` field".to_string(),
+        });
+    };
+
+    if matches!(
+        credential_type.as_str(),
+        "service_account" | "external_account" | "impersonated_service_account" | "authorized_user"
+    ) {
+        Ok((parsed, credential_type))
+    } else {
+        Err(GcpError::InvalidCredentialType { credential_type })
+    }
 }
 
-async fn get_token_implicit() -> Result<Token, GcpError> {
-    debug!("Fetching implicit GCP authentication token.");
-    let req = http::Request::get(SERVICE_ACCOUNT_TOKEN_URL)
-        .header("Metadata-Flavor", "Google")
-        .body(hyper::Body::empty())
-        .unwrap();
+fn build_file_credentials(
+    credentials_json: serde_json::Value,
+    credential_type: &str,
+    scope: Scope,
+) -> Result<AccessTokenCredentials, GcpError> {
+    let credentials = match credential_type {
+        "service_account" => service_account::Builder::new(credentials_json)
+            .with_access_specifier(service_account::AccessSpecifier::from_scopes([
+                scope.as_scope()
+            ]))
+            .build_access_token_credentials(),
+        "external_account" => external_account::Builder::new(credentials_json)
+            .with_scopes([scope.as_scope()])
+            .build_access_token_credentials(),
+        "impersonated_service_account" => impersonated::Builder::new(credentials_json)
+            .with_scopes([scope.as_scope()])
+            .build_access_token_credentials(),
+        "authorized_user" => user_account::Builder::new(credentials_json)
+            .with_scopes([scope.as_scope()])
+            .build_access_token_credentials(),
+        _ => unreachable!("credential type validated before calling build_file_credentials"),
+    };
 
-    let proxy = ProxyConfig::from_env();
-    let res = HttpClient::new(None, &proxy)
-        .context(BuildHttpClientSnafu)?
-        .send(req)
+    credentials.map_err(|error| GcpError::InvalidCredentials {
+        message: error.to_string(),
+    })
+}
+
+async fn fetch_token(creds: &AccessTokenCredentials, implicit: bool) -> Result<String, GcpError> {
+    debug!("Fetching GCP authentication token.");
+    creds
+        .access_token()
         .await
-        .context(GetImplicitTokenSnafu)?;
-
-    let body = res.into_body();
-    let bytes = body
-        .collect()
-        .await
-        .map(Collected::to_bytes)
-        .context(GetTokenBytesSnafu)?;
-
-    // Token::from_str is irresponsible and may panic!
-    match serde_json::from_slice::<Token>(&bytes) {
-        Ok(token) => Ok(token),
-        Err(error) => Err(match serde_json::from_slice::<TokenErr>(&bytes) {
-            Ok(error) => GcpError::TokenFromJson { source: error },
-            Err(_) => GcpError::TokenJsonFromStr { source: error },
-        }),
-    }
+        .map(|token| format!("Bearer {}", token.token))
+        .map_err(|error| {
+            if implicit {
+                GcpError::GetImplicitToken {
+                    message: error.to_string(),
+                }
+            } else {
+                GcpError::GetToken {
+                    message: error.to_string(),
+                }
+            }
+        })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use serde_json::json;
+    use wiremock::{
+        Mock, MockServer, Request, Respond, ResponseTemplate,
+        matchers::{method, path},
+    };
+
     use super::*;
     use crate::assert_downcast_matches;
 
     #[tokio::test]
     async fn fails_missing_creds() {
         let error = build_auth("").await.expect_err("build failed to error");
-        assert_downcast_matches!(error, GcpError, GcpError::GetImplicitToken { .. });
+        let Some(error) = error.downcast_ref::<GcpError>() else {
+            panic!("unexpected error type");
+        };
+        assert!(matches!(
+            error,
+            GcpError::GetImplicitToken { .. } | GcpError::InvalidCredentials { .. }
+        ));
         // This should be a more relevant error
     }
 
@@ -373,6 +444,61 @@ mod tests {
         assert_downcast_matches!(error, GcpError, GcpError::InvalidApiKey { .. });
     }
 
+    #[tokio::test]
+    async fn uses_external_account_credentials() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "mock-access-token",
+                "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                "token_type": "Bearer",
+                "expires_in": 3600
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let (credentials_path, _tempdir) =
+            create_external_account_credentials(&mock_server.uri()).await;
+
+        let auth = build_auth(&format!(r#"credentials_path = "{credentials_path}""#))
+            .await
+            .expect("build_auth failed");
+
+        assert!(matches!(auth, GcpAuthenticator::Credentials(..)));
+        assert_eq!(
+            auth.make_token().as_deref(),
+            Some("Bearer mock-access-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn regenerate_token_notifies_watchers() {
+        let mock_server = MockServer::start().await;
+        let token_counter = Arc::new(AtomicUsize::new(0));
+
+        Mock::given(method("POST"))
+            .and(path("/v1/token"))
+            .respond_with(RotatingTokenResponder {
+                token_counter: Arc::clone(&token_counter),
+            })
+            .mount(&mock_server)
+            .await;
+
+        let (credentials_path, _tempdir) =
+            create_external_account_credentials(&mock_server.uri()).await;
+
+        let auth = build_auth(&format!(r#"credentials_path = "{credentials_path}""#))
+            .await
+            .expect("build_auth failed");
+
+        let mut token_generator = auth.spawn_regenerate_token();
+        tokio::time::timeout(Duration::from_secs(5), token_generator.changed())
+            .await
+            .expect("timed out waiting for token refresh")
+            .expect("token watcher failed");
+    }
+
     fn apply_uri(auth: &GcpAuthenticator, uri: &str) -> String {
         let mut uri: Uri = uri.parse().unwrap();
         auth.apply_uri(&mut uri);
@@ -382,5 +508,53 @@ mod tests {
     async fn build_auth(toml: &str) -> crate::Result<GcpAuthenticator> {
         let config: GcpAuthConfig = toml::from_str(toml).expect("Invalid TOML");
         config.build(Scope::Compute).await
+    }
+
+    async fn create_external_account_credentials(
+        mock_server_uri: &str,
+    ) -> (String, tempfile::TempDir) {
+        let tempdir = tempfile::tempdir().expect("failed to create temp dir");
+        let subject_token_path = tempdir.path().join("subject.token");
+        tokio::fs::write(&subject_token_path, "header.payload.signature")
+            .await
+            .expect("failed to write subject token");
+
+        let credentials = json!({
+            "type": "external_account",
+            "audience": "//iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/test-pool/providers/test-provider",
+            "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+            "token_url": format!("{mock_server_uri}/v1/token"),
+            "credential_source": {
+                "file": subject_token_path,
+                "format": {
+                    "type": "text"
+                }
+            }
+        });
+
+        let credentials_path = tempdir.path().join("credentials.json");
+        tokio::fs::write(&credentials_path, credentials.to_string())
+            .await
+            .expect("failed to write credentials file");
+
+        let credentials_path = credentials_path.to_string_lossy().replace('\\', "\\\\");
+
+        (credentials_path, tempdir)
+    }
+
+    struct RotatingTokenResponder {
+        token_counter: Arc<AtomicUsize>,
+    }
+
+    impl Respond for RotatingTokenResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            let token_value = self.token_counter.fetch_add(1, Ordering::Relaxed);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": format!("mock-access-token-{token_value}"),
+                "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                "token_type": "Bearer",
+                "expires_in": 3600
+            }))
+        }
     }
 }

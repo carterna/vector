@@ -8,7 +8,7 @@ components: sinks: [Name=string]: {
 	if strings.HasPrefix(Name, "gcp_") {
 		env_vars: {
 			GOOGLE_APPLICATION_CREDENTIALS: {
-				description:   "The filename for a Google Cloud service account credentials JSON file used for authentication."
+				description:   "The filename for a Google Cloud credentials JSON file used for authentication. Supported types include `service_account`, `external_account` (Workload Identity Federation), `impersonated_service_account`, and `authorized_user`."
 				relevant_when: "endpoint = null"
 				type: string: {
 					default: null

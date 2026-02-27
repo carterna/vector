@@ -597,7 +597,7 @@ components: {
 			}
 			_gcp_credentials_path: {
 				common:      true
-				description: "The filename for a Google Cloud service account credentials JSON file used to authenticate access to the pubsub project and topic. If this is unset, Vector checks the `GOOGLE_APPLICATION_CREDENTIALS` environment variable for a filename.\n\nIf no filename is named, Vector will attempt to fetch an instance service account for the compute instance the program is running on. If Vector is not running on a GCE instance, you must define a credentials file as above."
+				description: "The filename for a Google Cloud credentials JSON file used to authenticate access to the pubsub project and topic. Supported types include `service_account`, `external_account` (Workload Identity Federation), `impersonated_service_account`, and `authorized_user`. If this is unset, Vector checks the `GOOGLE_APPLICATION_CREDENTIALS` environment variable for a filename.\n\nIf no filename is named, Vector will attempt to fetch an instance service account for the compute instance the program is running on. If Vector is not running on a GCE instance, you must define a credentials file as above."
 				required:    false
 				type: string: {
 					default: null
